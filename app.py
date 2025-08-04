@@ -1,21 +1,44 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, abort
+from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, abort, escape
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_wtf.csrf import CSRFProtect, generate_csrf
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timedelta
 import os
 import io
 import base64
 import uuid
 import json
+import secrets
+import re
+from functools import wraps
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'ecommerce_secret_key_2024'
+
+# Generate a secure secret key
+app.config['SECRET_KEY'] = secrets.token_hex(32)
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///ecommerce.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['UPLOAD_FOLDER'] = 'static/uploads'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+
+# Security configurations
+app.config['SESSION_COOKIE_SECURE'] = True
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
+app.config['WTF_CSRF_TIME_LIMIT'] = 3600  # CSRF token expires in 1 hour
+
+# Initialize security extensions
+csrf = CSRFProtect(app)
+limiter = Limiter(
+    app,
+    key_func=get_remote_address,
+    default_limits=["1000 per hour", "50 per minute"]
+)
 
 # Katalog yaratish
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
@@ -24,6 +47,73 @@ db = SQLAlchemy(app)
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
+
+# Security middleware and functions
+@app.before_request
+def security_headers():
+    """Add security headers to all responses"""
+    pass
+
+@app.after_request
+def add_security_headers(response):
+    """Add comprehensive security headers"""
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['X-XSS-Protection'] = '1; mode=block'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
+        "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
+        "img-src 'self' data: https: blob:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none';"
+    )
+    return response
+
+def admin_required(f):
+    """Decorator to require admin access"""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not current_user.is_authenticated or not current_user.is_admin:
+            abort(403)
+        return f(*args, **kwargs)
+    return decorated_function
+
+def sanitize_input(text):
+    """Sanitize user input to prevent XSS"""
+    if not text:
+        return ""
+    # Basic HTML entity encoding
+    text = escape(text)
+    # Remove potentially dangerous patterns
+    text = re.sub(r'<script.*?</script>', '', text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r'javascript:', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'on\w+\s*=', '', text, flags=re.IGNORECASE)
+    return text
+
+def validate_email(email):
+    """Validate email format"""
+    pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    return re.match(pattern, email) is not None
+
+def validate_password_strength(password):
+    """Validate password strength"""
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters long"
+    if not re.search(r'[A-Z]', password):
+        return False, "Password must contain at least one uppercase letter"
+    if not re.search(r'[a-z]', password):
+        return False, "Password must contain at least one lowercase letter"
+    if not re.search(r'\d', password):
+        return False, "Password must contain at least one number"
+    return True, "Password is strong"
+
+@app.context_processor
+def inject_csrf_token():
+    """Inject CSRF token into all templates"""
+    return dict(csrf_token=generate_csrf)
 
 # Modellar
 class User(UserMixin, db.Model):
@@ -170,65 +260,118 @@ def index():
                          cart_count=get_cart_count())
 
 @app.route('/register', methods=['GET', 'POST'])
+@limiter.limit("5 per minute")
 def register():
     if request.method == 'POST':
-        username = request.form.get('username')
-        email = request.form.get('email')
-        password = request.form.get('password')
-        confirm_password = request.form.get('confirm_password')
-        first_name = request.form.get('first_name')
-        last_name = request.form.get('last_name')
+        # Sanitize inputs
+        username = sanitize_input(request.form.get('username', '').strip())
+        email = sanitize_input(request.form.get('email', '').strip().lower())
+        password = request.form.get('password', '')
+        confirm_password = request.form.get('confirm_password', '')
+        first_name = sanitize_input(request.form.get('first_name', '').strip())
+        last_name = sanitize_input(request.form.get('last_name', '').strip())
         
-        # Validation
-        if not username or not email or not password:
-            flash('Barcha maydonlarni to\'ldiring!', 'error')
-            return render_template('register.html')
+        # Comprehensive validation
+        errors = []
+        
+        if not username or len(username) < 3:
+            errors.append('Username must be at least 3 characters long')
+        elif not re.match(r'^[a-zA-Z0-9_]+$', username):
+            errors.append('Username can only contain letters, numbers, and underscores')
+        
+        if not email:
+            errors.append('Email is required')
+        elif not validate_email(email):
+            errors.append('Please provide a valid email address')
+        
+        if not password:
+            errors.append('Password is required')
+        else:
+            is_strong, message = validate_password_strength(password)
+            if not is_strong:
+                errors.append(message)
+        
         if password != confirm_password:
-            flash('Parollar mos emas!', 'error')
-            return render_template('register.html')
-        if len(password) < 6:
-            flash('Parol kamida 6 belgidan iborat bo\'lishi kerak!', 'error')
-            return render_template('register.html')
+            errors.append('Passwords do not match')
+        
+        if not first_name:
+            errors.append('First name is required')
+        if not last_name:
+            errors.append('Last name is required')
         
         # Check if user exists
         if User.query.filter_by(username=username).first():
-            flash('Bu foydalanuvchi nomi band!', 'error')
-            return render_template('register.html')
+            errors.append('Username is already taken')
         if User.query.filter_by(email=email).first():
-            flash('Bu email allaqachon ro\'yxatdan o\'tgan!', 'error')
-            return render_template('register.html')
+            errors.append('Email is already registered')
         
-        # Create user
-        user = User(
-            username=username,
-            email=email,
-            first_name=first_name,
-            last_name=last_name
-        )
-        user.set_password(password)
-        db.session.add(user)
-        db.session.commit()
-        flash('Muvaffaqiyatli ro\'yxatdan o\'tdingiz!', 'success')
-        return redirect(url_for('login'))
-    return render_template('register.html')
+        if errors:
+            for error in errors:
+                flash(error, 'error')
+            return render_template('register.html', cart_count=get_cart_count())
+        
+        try:
+            # Create new user
+            user = User(
+                username=username,
+                email=email,
+                first_name=first_name,
+                last_name=last_name
+            )
+            user.set_password(password)
+            db.session.add(user)
+            db.session.commit()
+            
+            flash('Account created successfully! Please log in.', 'success')
+            return redirect(url_for('login'))
+            
+        except Exception as e:
+            db.session.rollback()
+            flash('Registration failed. Please try again.', 'error')
+            return render_template('register.html', cart_count=get_cart_count())
+    
+    return render_template('register.html', cart_count=get_cart_count())
 
 @app.route('/login', methods=['GET', 'POST'])
+@limiter.limit("10 per minute")
 def login():
+    if current_user.is_authenticated:
+        return redirect(url_for('index'))
+        
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
+        # Sanitize inputs
+        username_or_email = sanitize_input(request.form.get('username', '').strip().lower())
+        password = request.form.get('password', '')
         remember = bool(request.form.get('remember'))
-        if not email or not password:
-            flash('Email va parolni kiriting!', 'error')
-            return render_template('login.html')
-        user = User.query.filter_by(email=email).first()
+        
+        if not username_or_email or not password:
+            flash('Please enter both username/email and password.', 'error')
+            return render_template('login.html', cart_count=get_cart_count())
+        
+        # Try to find user by email or username
+        user = User.query.filter(
+            (User.email == username_or_email) | 
+            (User.username == username_or_email)
+        ).first()
+        
         if user and user.check_password(password):
             login_user(user, remember=remember)
+            
+            # Update last login time (if you have this field)
+            # user.last_login = datetime.utcnow()
+            # db.session.commit()
+            
+            flash('Welcome back!', 'success')
             next_page = request.args.get('next')
-            return redirect(next_page) if next_page else redirect(url_for('index'))
+            
+            # Validate next page to prevent open redirect
+            if next_page and next_page.startswith('/'):
+                return redirect(next_page)
+            return redirect(url_for('index'))
         else:
-            flash('Noto\'g\'ri email yoki parol!', 'error')
-    return render_template('login.html')
+            flash('Invalid username/email or password.', 'error')
+            
+    return render_template('login.html', cart_count=get_cart_count())
 
 @app.route('/logout')
 @login_required
